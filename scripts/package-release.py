@@ -198,11 +198,78 @@ def collect_patch_hashes(repo_root: Path) -> list[dict]:
     return patches
 
 
+PROVENANCE_MARKERS = (b"INVISIBLE_CHROMIUM_PROFILE",)
+
+
+def scan_binary_provenance(path: Path) -> tuple[str, int, dict[str, bool]]:
+    """Single-pass SHA-256, byte size, and provenance marker check on `chrome`."""
+    h = hashlib.sha256()
+    found = {m: False for m in PROVENANCE_MARKERS}
+    overlap = b""
+    size = 0
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            size += len(chunk)
+            h.update(chunk)
+            window = overlap + chunk
+            for m, seen in found.items():
+                if not seen and m in window:
+                    found[m] = True
+            overlap = chunk[-64:]
+    return h.hexdigest(), size, {m.decode("ascii"): ok for m, ok in found.items()}
+
+
+def write_local_tree_seal(
+    *,
+    tree_or_binary: Path,
+    out_path: Path,
+    tag: str,
+    repository: str,
+    baseline: dict,
+) -> dict:
+    resolved = tree_or_binary.expanduser().resolve()
+    chrome = resolved / "chrome" if resolved.is_dir() else resolved
+    if not chrome.is_file():
+        raise FileNotFoundError(f"Chromium executable not found at {chrome}")
+    binary_sha256, binary_size, markers = scan_binary_provenance(chrome)
+    missing = [k for k, ok in markers.items() if not ok]
+    if missing:
+        raise RuntimeError(
+            f"Refusing to seal {chrome}: missing stealth provenance marker(s): {', '.join(missing)}"
+        )
+    seal = {
+        "schema": 2,
+        "engine": "chromium",
+        "tag": tag,
+        "version": baseline["version"],
+        "milestone": baseline["milestone"],
+        "source_commit": baseline["commit"],
+        "v8_commit": baseline["dependencies"]["v8"],
+        "repository": repository,
+        "binary_sha256": binary_sha256,
+        "binary_size": binary_size,
+        "assets": {},
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(seal, indent=2) + "\n", encoding="utf-8")
+    return seal
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build-dir", required=True, type=Path, help="Path to Chromium out/Release")
-    parser.add_argument("--out-dir", required=True, type=Path, help="Destination release directory")
-    parser.add_argument("--tag", required=True, help="Release tag, e.g. chromium-157.0.8103.50-r1")
+    parser.add_argument("--build-dir", type=Path, help="Path to Chromium out/Release")
+    parser.add_argument("--out-dir", type=Path, help="Destination release directory")
+    parser.add_argument(
+        "--seal-from-tree",
+        type=Path,
+        help="Write a local schema-2 seal.json for an existing chrome binary or build directory without packaging a tarball",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="Output seal.json path when using --seal-from-tree",
+    )
+    parser.add_argument("--tag", required=True, help="Release tag, e.g. chromium-159.0.8154.112-r2")
     parser.add_argument(
         "--repository",
         default="idawnlight/chromium_antidetect_patch",
@@ -213,6 +280,22 @@ def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     baseline = json.loads((repo_root / "baseline.json").read_text(encoding="utf-8"))
     version = baseline["version"]
+
+    if args.seal_from_tree is not None:
+        if args.out is None:
+            parser.error("--out is required with --seal-from-tree")
+        seal = write_local_tree_seal(
+            tree_or_binary=args.seal_from_tree,
+            out_path=args.out.resolve(),
+            tag=args.tag,
+            repository=args.repository,
+            baseline=baseline,
+        )
+        print(json.dumps(seal, indent=2))
+        return
+
+    if args.build_dir is None or args.out_dir is None:
+        parser.error("--build-dir and --out-dir are required unless --seal-from-tree is set")
 
     out_dir = args.out_dir.resolve()
     if out_dir.exists():
@@ -226,6 +309,12 @@ def main() -> None:
         stage_dir = Path(tmp) / "payload"
         stage_dir.mkdir()
         payload_files = stage_release(args.build_dir.resolve(), stage_dir)
+        chrome_sha256, chrome_size, markers = scan_binary_provenance(stage_dir / "chrome")
+        missing = [k for k, ok in markers.items() if not ok]
+        if missing:
+            raise RuntimeError(
+                f"Staged chrome is missing stealth provenance marker(s): {', '.join(missing)}"
+            )
         write_deterministic_targz(stage_dir, archive_path)
 
     archive_sha256 = sha256_file(archive_path)
@@ -233,7 +322,7 @@ def main() -> None:
     patch_hashes = collect_patch_hashes(repo_root)
 
     seal = {
-        "schema": 1,
+        "schema": 2,
         "engine": "chromium",
         "tag": args.tag,
         "version": version,
@@ -247,6 +336,8 @@ def main() -> None:
                 "url": f"https://github.com/{args.repository}/releases/download/{args.tag}/{archive_name}",
                 "size_bytes": archive_size,
                 "sha256": archive_sha256,
+                "binary_size": chrome_size,
+                "binary_sha256": chrome_sha256,
                 "entry_rel": "chrome",
             }
         },

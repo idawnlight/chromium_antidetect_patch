@@ -1,0 +1,490 @@
+diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
+index 4b2211e518..59f7642b04 100644
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -71,6 +71,7 @@
+ #include "content/browser/browser_thread_impl.h"
+ #include "content/browser/gpu/gpu_main_thread_factory.h"
+ #include "content/browser/memory_coordinator/browser_memory_coordinator_impl.h"
++#include "content/browser/proxy_auth_credentials.h"
+ #include "content/browser/renderer_host/render_process_host_impl.h"
+ #include "content/browser/scheduler/browser_task_executor.h"
+ #include "content/browser/service_host/utility_process_host.h"
+@@ -1121,6 +1122,13 @@ int ContentMainRunnerImpl::Initialize(ContentMainParams params) {
+ 
+   delegate_->SandboxInitialized(process_type);
+ 
++  if (process_type.empty()) {
++    // Parse launch-level proxy auth credentials and scrub the env var BEFORE
++    // InitializeZygoteSandboxForBrowserProcess() forks the Zygote so neither
++    // the Zygote nor any renderer/GPU/utility child process inherits them.
++    InitializeNativeProxyAuthFromEnv();
++  }
++
+ #if BUILDFLAG(USE_ZYGOTE)
+   if (process_type.empty()) {
+     // The sandbox host needs to be initialized before forking a thread to
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 0666c02290..c8ade260ee 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -1617,6 +1617,8 @@ source_set("browser") {
+     "process_lock_shim.h",
+     "process_reuse_policy.h",
+     "process_visibility_util.cc",
++    "proxy_auth_credentials.cc",
++    "proxy_auth_credentials.h",
+     "push_messaging/push_messaging_context.cc",
+     "push_messaging/push_messaging_context.h",
+     "push_messaging/push_messaging_manager.cc",
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+index 654641b4e7..5a5bbf95d3 100644
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -92,6 +92,7 @@
+ #include "content/browser/metrics/histogram_synchronizer.h"
+ #include "content/browser/network/browser_online_state_observer.h"
+ #include "content/browser/network_service_instance_impl.h"
++#include "content/browser/proxy_auth_credentials.h"
+ #include "content/browser/renderer_host/media/media_stream_manager.h"
+ #include "content/browser/renderer_host/render_process_host_impl.h"
+ #include "content/browser/scheduler/browser_task_executor.h"
+@@ -584,6 +585,7 @@ void BrowserMainLoop::Init() {
+ 
+ int BrowserMainLoop::EarlyInitialization() {
+   TRACE_EVENT0("startup", "BrowserMainLoop::EarlyInitialization");
++  InitializeNativeProxyAuthFromEnv();
+ 
+ #if BUILDFLAG(USE_ZYGOTE)
+   // The initialization of the sandbox host ends up with forking the Zygote
+diff --git a/content/browser/devtools/protocol/target_handler.cc b/content/browser/devtools/protocol/target_handler.cc
+index ab929ab0fc..7e9c0c406f 100644
+--- a/content/browser/devtools/protocol/target_handler.cc
++++ b/content/browser/devtools/protocol/target_handler.cc
+@@ -18,6 +18,7 @@
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/strings/stringprintf.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/unguessable_token.h"
+ #include "base/values.h"
+ #include "build/build_config.h"
+@@ -28,6 +29,7 @@
+ #include "content/browser/devtools/protocol/target_auto_attacher.h"
+ #include "content/browser/devtools/render_frame_devtools_agent_host.h"
+ #include "content/browser/devtools/web_contents_devtools_agent_host.h"
++#include "content/browser/proxy_auth_credentials.h"
+ #include "content/browser/renderer_host/frame_tree_node.h"
+ #include "content/browser/renderer_host/navigation_request.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
+@@ -1548,6 +1550,8 @@ void TargetHandler::CreateBrowserContext(
+     std::optional<String> in_proxyBypassList,
+     std::unique_ptr<protocol::Array<String>>
+         in_originsToGrantUniversalNetworkAccess,
++    std::optional<String> in_proxyUsername,
++    std::optional<String> in_proxyPassword,
+     std::unique_ptr<CreateBrowserContextCallback> callback) {
+   if (access_mode_ != AccessMode::kBrowser) {
+     callback->sendFailure(Response::ServerError(kNotAllowedError));
+@@ -1594,6 +1598,16 @@ void TargetHandler::CreateBrowserContext(
+     pending_proxy_config_.reset();
+     return;
+   }
++  if (in_proxyServer.has_value()) {
++    std::optional<net::AuthCredentials> creds;
++    if (in_proxyUsername.has_value() || in_proxyPassword.has_value()) {
++      creds.emplace(
++          base::UTF8ToUTF16(in_proxyUsername.value_or(std::string())),
++          base::UTF8ToUTF16(in_proxyPassword.value_or(std::string())));
++    }
++    SetBrowserContextProxyAuthOverride(context, in_proxyServer.value(),
++                                       std::move(creds));
++  }
+ 
+   for (const auto& origin : originsToGrantUniversalNetworkAccess) {
+     std::vector<network::mojom::CorsOriginPatternPtr> allow_patterns;
+diff --git a/content/browser/devtools/protocol/target_handler.h b/content/browser/devtools/protocol/target_handler.h
+index b0ab17ba10..3df77b3bd4 100644
+--- a/content/browser/devtools/protocol/target_handler.h
++++ b/content/browser/devtools/protocol/target_handler.h
+@@ -110,6 +110,8 @@ class TargetHandler : public DevToolsDomainHandler,
+       std::optional<String> in_proxyBypassList,
+       std::unique_ptr<protocol::Array<String>>
+           in_originsToGrantUniversalNetworkAccess,
++      std::optional<String> in_proxyUsername,
++      std::optional<String> in_proxyPassword,
+       std::unique_ptr<CreateBrowserContextCallback> callback) override;
+   void DisposeBrowserContext(
+       const std::string& context_id,
+diff --git a/content/browser/network_service_client.cc b/content/browser/network_service_client.cc
+index 439018c45f..bc859e29f9 100644
+--- a/content/browser/network_service_client.cc
++++ b/content/browser/network_service_client.cc
+@@ -15,6 +15,7 @@
+ #include "base/unguessable_token.h"
+ #include "build/build_config.h"
+ #include "content/browser/browsing_data/clear_site_data_handler.h"
++#include "content/browser/proxy_auth_credentials.h"
+ #include "content/browser/ssl/ssl_manager.h"
+ #include "content/browser/webrtc/webrtc_connections_observer.h"
+ #include "content/public/browser/browser_context.h"
+@@ -284,7 +285,9 @@ void NetworkServiceClient::OnAuthRequired(
+         auth_challenge_responder) {
+   mojo::Remote<network::mojom::AuthChallengeResponder>
+       auth_challenge_responder_remote(std::move(auth_challenge_responder));
+-  auth_challenge_responder_remote->OnAuthCredentials(std::nullopt);
++  auth_challenge_responder_remote->OnAuthCredentials(
++      ResolveNativeProxyAuthCredentials(nullptr, auth_info,
++                                        first_auth_attempt));
+ }
+ 
+ void NetworkServiceClient::OnLocalNetworkAccessPermissionRequired(
+diff --git a/content/browser/proxy_auth_credentials.cc b/content/browser/proxy_auth_credentials.cc
+new file mode 100644
+index 0000000000..1c852b0474
+--- /dev/null
++++ b/content/browser/proxy_auth_credentials.cc
+@@ -0,0 +1,230 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/browser/proxy_auth_credentials.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/environment.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/supports_user_data.h"
++#include "base/values.h"
++#include "content/public/browser/browser_context.h"
++#include "url/gurl.h"
++
++namespace content {
++
++namespace {
++
++constexpr char kProxyAuthEnvVar[] = "INVISIBLE_CHROMIUM_PROXY_AUTH";
++const void* const kBrowserContextProxyAuthKey = &kBrowserContextProxyAuthKey;
++
++void ParseProxyTargets(std::string_view server_spec,
++                       std::vector<url::SchemeHostPort>* targets,
++                       bool* wildcard) {
++  targets->clear();
++  *wildcard = false;
++
++  std::string_view trimmed =
++      base::TrimWhitespaceASCII(server_spec, base::TRIM_ALL);
++  if (trimmed.empty() || trimmed == "*") {
++    *wildcard = true;
++    return;
++  }
++
++  for (std::string_view part : base::SplitStringPiece(
++           trimmed, ";", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    // Handle Chromium multi-scheme syntax like "http=127.0.0.1:8080;https=...".
++    size_t scheme_sep = part.find("://");
++    size_t eq_pos = part.find('=');
++    if (eq_pos != std::string_view::npos &&
++        (scheme_sep == std::string_view::npos || eq_pos < scheme_sep)) {
++      part = base::TrimWhitespaceASCII(part.substr(eq_pos + 1), base::TRIM_ALL);
++    }
++    if (part.empty()) {
++      continue;
++    }
++
++    std::string candidate;
++    if (part.find("://") == std::string_view::npos) {
++      candidate.reserve(7 + part.size());
++      candidate.append("http://");
++      candidate.append(part);
++    } else {
++      candidate.assign(part);
++    }
++
++    GURL url(candidate);
++    if (!url.is_valid()) {
++      continue;
++    }
++    url::SchemeHostPort shp(url);
++    if (shp.IsValid()) {
++      targets->push_back(std::move(shp));
++    }
++  }
++}
++
++std::optional<ProxyAuthEntry> ParseEntryDict(const base::DictValue& dict) {
++  const std::string* username = dict.FindString("username");
++  const std::string* password = dict.FindString("password");
++  if (!username && !password) {
++    return std::nullopt;
++  }
++
++  ProxyAuthEntry entry;
++  const std::string* server = dict.FindString("server");
++  ParseProxyTargets(server ? std::string_view(*server) : std::string_view(),
++                    &entry.targets, &entry.wildcard);
++  if (!entry.wildcard && entry.targets.empty()) {
++    return std::nullopt;
++  }
++
++  entry.credentials = net::AuthCredentials(
++      base::UTF8ToUTF16(username ? std::string_view(*username)
++                                 : std::string_view()),
++      base::UTF8ToUTF16(password ? std::string_view(*password)
++                                 : std::string_view()));
++  return entry;
++}
++
++bool EntryMatchesChallenger(const ProxyAuthEntry& entry,
++                            const url::SchemeHostPort& challenger) {
++  if (entry.wildcard) {
++    return true;
++  }
++  for (const auto& target : entry.targets) {
++    if (target == challenger) {
++      return true;
++    }
++  }
++  return false;
++}
++
++const std::vector<ProxyAuthEntry>& GetLaunchProxyAuthEntries() {
++  static const base::NoDestructor<std::vector<ProxyAuthEntry>> entries([] {
++    std::unique_ptr<base::Environment> env = base::Environment::Create();
++    std::optional<std::string> raw = env->GetVar(kProxyAuthEnvVar);
++    env->UnSetVar(kProxyAuthEnvVar);
++    if (!raw || raw->empty()) {
++      return std::vector<ProxyAuthEntry>();
++    }
++    return ParseProxyAuthJson(*raw);
++  }());
++  return *entries;
++}
++
++class BrowserContextProxyAuthData : public base::SupportsUserData::Data {
++ public:
++  explicit BrowserContextProxyAuthData(std::optional<ProxyAuthEntry> entry)
++      : entry_(std::move(entry)) {}
++  ~BrowserContextProxyAuthData() override = default;
++
++  const std::optional<ProxyAuthEntry>& entry() const { return entry_; }
++
++ private:
++  std::optional<ProxyAuthEntry> entry_;
++};
++
++}  // namespace
++
++ProxyAuthEntry::ProxyAuthEntry() = default;
++ProxyAuthEntry::ProxyAuthEntry(const ProxyAuthEntry&) = default;
++ProxyAuthEntry& ProxyAuthEntry::operator=(const ProxyAuthEntry&) = default;
++ProxyAuthEntry::ProxyAuthEntry(ProxyAuthEntry&&) = default;
++ProxyAuthEntry& ProxyAuthEntry::operator=(ProxyAuthEntry&&) = default;
++ProxyAuthEntry::~ProxyAuthEntry() = default;
++
++std::vector<ProxyAuthEntry> ParseProxyAuthJson(std::string_view json) {
++  std::vector<ProxyAuthEntry> result;
++  std::optional<base::DictValue> root =
++      base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!root) {
++    return result;
++  }
++
++  if (const base::ListValue* list = root->FindList("entries")) {
++    for (const base::Value& item : *list) {
++      const base::DictValue* dict = item.GetIfDict();
++      if (!dict) {
++        continue;
++      }
++      if (auto parsed = ParseEntryDict(*dict)) {
++        result.push_back(std::move(*parsed));
++      }
++    }
++    return result;
++  }
++
++  if (auto parsed = ParseEntryDict(*root)) {
++    result.push_back(std::move(*parsed));
++  }
++  return result;
++}
++
++void SetBrowserContextProxyAuthOverride(
++    BrowserContext* browser_context,
++    std::string_view proxy_server,
++    std::optional<net::AuthCredentials> credentials) {
++  if (!browser_context) {
++    return;
++  }
++
++  std::optional<ProxyAuthEntry> entry;
++  if (credentials.has_value()) {
++    ProxyAuthEntry parsed;
++    ParseProxyTargets(proxy_server, &parsed.targets, &parsed.wildcard);
++    if (parsed.wildcard || !parsed.targets.empty()) {
++      parsed.credentials = std::move(*credentials);
++      entry = std::move(parsed);
++    }
++  }
++  browser_context->SetUserData(
++      kBrowserContextProxyAuthKey,
++      std::make_unique<BrowserContextProxyAuthData>(std::move(entry)));
++}
++
++void InitializeNativeProxyAuthFromEnv() {
++  (void)GetLaunchProxyAuthEntries();
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  env->UnSetVar(kProxyAuthEnvVar);
++}
++
++std::optional<net::AuthCredentials> ResolveNativeProxyAuthCredentials(
++    BrowserContext* browser_context,
++    const net::AuthChallengeInfo& auth_info,
++    bool first_auth_attempt) {
++  if (!auth_info.is_proxy || !first_auth_attempt) {
++    return std::nullopt;
++  }
++
++  if (browser_context) {
++    if (auto* override_data = static_cast<BrowserContextProxyAuthData*>(
++            browser_context->GetUserData(kBrowserContextProxyAuthKey))) {
++      if (!override_data->entry().has_value()) {
++        return std::nullopt;
++      }
++      if (EntryMatchesChallenger(*override_data->entry(),
++                                 auth_info.challenger)) {
++        return override_data->entry()->credentials;
++      }
++      return std::nullopt;
++    }
++  }
++
++  for (const auto& entry : GetLaunchProxyAuthEntries()) {
++    if (EntryMatchesChallenger(entry, auth_info.challenger)) {
++      return entry.credentials;
++    }
++  }
++  return std::nullopt;
++}
++
++}  // namespace content
+diff --git a/content/browser/proxy_auth_credentials.h b/content/browser/proxy_auth_credentials.h
+new file mode 100644
+index 0000000000..429c5ee9e3
+--- /dev/null
++++ b/content/browser/proxy_auth_credentials.h
+@@ -0,0 +1,66 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_BROWSER_PROXY_AUTH_CREDENTIALS_H_
++#define CONTENT_BROWSER_PROXY_AUTH_CREDENTIALS_H_
++
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "content/common/content_export.h"
++#include "net/base/auth.h"
++#include "url/scheme_host_port.h"
++
++namespace content {
++
++class BrowserContext;
++
++struct CONTENT_EXPORT ProxyAuthEntry {
++  ProxyAuthEntry();
++  ProxyAuthEntry(const ProxyAuthEntry&);
++  ProxyAuthEntry& operator=(const ProxyAuthEntry&);
++  ProxyAuthEntry(ProxyAuthEntry&&);
++  ProxyAuthEntry& operator=(ProxyAuthEntry&&);
++  ~ProxyAuthEntry();
++
++  std::vector<url::SchemeHostPort> targets;
++  bool wildcard = false;
++  net::AuthCredentials credentials;
++};
++
++// Parses the INVISIBLE_CHROMIUM_PROXY_AUTH JSON payload.
++// Accepts either a single object:
++//   {"server": "http://host:port", "username": "u", "password": "p"}
++// or a container object:
++//   {"entries": [{"server": "...", "username": "...", "password": "..."}]}
++// Omitting "server" or passing "*" matches any proxy challenger.
++CONTENT_EXPORT std::vector<ProxyAuthEntry> ParseProxyAuthJson(
++    std::string_view json);
++
++// Attaches an explicit per-BrowserContext proxy auth override (or clears it to
++// unauthenticated when `credentials` is std::nullopt so launch-level env
++// credentials are never leaked to an unauthenticated context proxy).
++CONTENT_EXPORT void SetBrowserContextProxyAuthOverride(
++    BrowserContext* browser_context,
++    std::string_view proxy_server,
++    std::optional<net::AuthCredentials> credentials);
++
++// Eagerly parses INVISIBLE_CHROMIUM_PROXY_AUTH into process memory and
++// immediately removes it from the environment so child processes (zygote,
++// renderer, GPU, utility) never inherit launch-level proxy credentials.
++CONTENT_EXPORT void InitializeNativeProxyAuthFromEnv();
++
++// Resolves native proxy authentication credentials for an HTTP/HTTPS proxy 407
++// challenge (Omnibox, SearchPrefetch, SystemNetworkContext, Service Workers,
++// and per-BrowserContext proxies). Returns std::nullopt for non-proxy 401
++// challenges or after the first attempt so invalid credentials never loop.
++CONTENT_EXPORT std::optional<net::AuthCredentials>
++ResolveNativeProxyAuthCredentials(BrowserContext* browser_context,
++                                  const net::AuthChallengeInfo& auth_info,
++                                  bool first_auth_attempt);
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_PROXY_AUTH_CREDENTIALS_H_
+diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
+index 3255bca5c0..0f4b11f1af 100644
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "content/browser/storage_partition_impl.h"
++#include "content/browser/proxy_auth_credentials.h"
+ 
+ #include <stdint.h>
+ 
+@@ -2069,6 +2070,13 @@ void StoragePartitionImpl::OnAuthRequired(
+   // not prompt for login.
+   CHECK(!do_not_prompt_for_login || auth_info.is_proxy,
+         base::NotFatalUntil::M163);
++  if (auto creds = ResolveNativeProxyAuthCredentials(browser_context_, auth_info,
++                                                     first_auth_attempt)) {
++    mojo::Remote<network::mojom::AuthChallengeResponder> responder(
++        std::move(auth_challenge_responder));
++    responder->OnAuthCredentials(std::move(creds));
++    return;
++  }
+ 
+   URLLoaderNetworkContext context =
+       url_loader_network_observers_.current_context();
+diff --git a/third_party/blink/public/devtools_protocol/domains/Target.pdl b/third_party/blink/public/devtools_protocol/domains/Target.pdl
+index 222ac76025..7cd5ed1f5c 100644
+--- a/third_party/blink/public/devtools_protocol/domains/Target.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Target.pdl
+@@ -129,6 +129,10 @@ domain Target
+       # An optional list of origins to grant unlimited cross-origin access to.
+       # Parts of the URL other than those constituting origin are ignored.
+       experimental optional array of string originsWithUniversalNetworkAccess
++      # Optional proxy authentication username for proxyServer.
++      experimental optional string proxyUsername
++      # Optional proxy authentication password for proxyServer.
++      experimental optional string proxyPassword
+     returns
+       # The id of the context created.
+       Browser.BrowserContextID browserContextId

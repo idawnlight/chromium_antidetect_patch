@@ -1,3 +1,4 @@
 0001-web-hardware-profile.patch
 0002-webgl-desktop-normalization.patch
 0003-automation-cdp-stealth.patch
+0004-native-proxy-auth.patch
